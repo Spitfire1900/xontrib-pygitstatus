@@ -1,5 +1,8 @@
 import contextlib
 import os
+import threading
+from collections import Counter
+from typing import NamedTuple
 
 from pygit2 import (
     Commit,
@@ -11,89 +14,156 @@ from pygit2.enums import (
     FileStatus,
 )
 from pygit2.repository import Repository as Repo
+from xonsh.built_ins import XSH
 from xonsh.prompt.base import (
     MultiPromptField,
     PromptField,
     PromptFields,
 )
-from xonsh.prompt.gitstatus import operations as gitstatus_operations
+from xonsh.prompt.gitstatus import get_operations
 
 # pylint: disable=no-name-in-module
 
 ### .venv/Lib/site-packages/xonsh/prompt/gitstatus.py
 
+_STAGED = (
+    FileStatus.INDEX_MODIFIED
+    | FileStatus.INDEX_NEW
+    | FileStatus.INDEX_RENAMED
+    | FileStatus.INDEX_TYPECHANGE
+    # Conflicts are intentionally excluded, unlike gitstatus
+    # | FileStatus.CONFLICTED
+)
+
+
+class _Once:
+    """Compute a value once, even when fields are rendered in several threads"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._done = False
+        self._value = None
+
+    def get(self, compute):
+        with self._lock:
+            if not self._done:
+                with contextlib.suppress(GitError):
+                    self._value = compute()
+                self._done = True
+        return self._value
+
+
+def _shared(compute, ctx: PromptFields | None = None):
+    """Result of compute(), shared by all fields of a single prompt render.
+
+    Returns None if compute() raised GitError. xonsh clears the field cache
+    before each prompt, which is also what discards these results.
+    Each compute function opens its own Repo, so that libgit2 objects are not
+    shared between threads ($ENABLE_ASYNC_PROMPT).
+    """
+    if ctx is None:
+        ctx = XSH.env['PROMPT_FIELDS']  # type: ignore
+    key = f'pygitstatus.{compute.__name__}'
+    return ctx._cache.setdefault(key, _Once()).get(compute)
+
+
+class _Status(NamedTuple):
+    total: int
+    staged: int
+    conflicts: int
+    changed: int
+    deleted: int
+    untracked: int
+
+
+def _status() -> _Status:
+    entries = Repo('.').status()
+    # few distinct flag combinations exist, so test each only once
+    flag_counts = Counter(entries.values())
+
+    def count(mask: FileStatus) -> int:
+        return sum(n for flags, n in flag_counts.items() if flags & mask)
+
+    return _Status(
+        total=len(entries),
+        staged=count(_STAGED),
+        conflicts=count(FileStatus.CONFLICTED),
+        changed=count(FileStatus.WT_MODIFIED),
+        deleted=count(FileStatus.WT_DELETED),
+        untracked=count(FileStatus.WT_NEW),
+    )
+
+
+def _set_status_count(fld: PromptField, ctx: PromptFields, name: str):
+    status = _shared(_status, ctx)
+    count = getattr(status, name) if status else 0
+    fld.value = str(count) if count else ''
+
+
+def _ahead_behind() -> tuple[int, int]:
+    repo = Repo('.')
+    local_commit = repo.head.target
+    local_branch = repo.branches.get(repo.head.shorthand)
+    if local_branch is not None and (upstream := local_branch.upstream) is not None:
+        return repo.ahead_behind(local_commit, upstream.target)
+    return (0, 0)
+
+
+def _diff_stats() -> tuple[int, int]:
+    diff = Repo('.').diff()
+    if isinstance(diff, Diff):
+        stats = diff.stats
+        return (stats.insertions, stats.deletions)
+    return (0, 0)
+
+
+def _head_shorthand() -> str:
+    return Repo('.').head.shorthand
+
+
+def _head_short_id() -> str:
+    return Repo('.').head.peel(Commit).short_id
+
+
+def _describe_tags() -> str:
+    return Repo('.').describe(describe_strategy=DescribeStrategy.TAGS)
+
 
 @PromptField.wrap(prefix='↑·', info='ahead', name='pygitstatus.ahead')
 def ahead(fld: PromptField, ctx: PromptFields):
-    fld.value = ''
-    _ahead, _behind = (0, 0)
-    with contextlib.suppress(GitError):
-        repo = Repo('.')
-
-        local_commit = repo.head.target
-        local_branch = repo.branches.get(repo.head.shorthand)
-        if local_branch is not None and (upstream := local_branch.upstream) is not None:
-            upstream_commit = upstream.target
-            _ahead, _behind = repo.ahead_behind(local_commit, upstream_commit)
-
-    fld.value = str(_ahead) if _ahead else ''
+    count = (_shared(_ahead_behind, ctx) or (0, 0))[0]
+    fld.value = str(count) if count else ''
 
 
 @PromptField.wrap(prefix='↓·', info='behind', name='pygitstatus.behind')
 def behind(fld: PromptField, ctx: PromptFields):
-    fld.value = ''
-    _ahead, _behind = (0, 0)
-    with contextlib.suppress(GitError):
-        repo = Repo('.')
-
-        local_commit = repo.head.target
-        local_branch = repo.branches.get(repo.head.shorthand)
-        if local_branch is not None and (upstream := local_branch.upstream) is not None:
-            upstream_commit = upstream.target
-            _ahead, _behind = repo.ahead_behind(local_commit, upstream_commit)
-
-    fld.value = str(_behind) if _behind else ''
+    count = (_shared(_ahead_behind, ctx) or (0, 0))[1]
+    fld.value = str(count) if count else ''
 
 
 @PromptField.wrap(prefix='{CYAN}', info='branch', name='pygitstatus.branch')
 def branch(fld: PromptField, ctx: PromptFields):
-    fld.value = ''
-    with contextlib.suppress(GitError):
-        repo = Repo('.')
-        fld.value = repo.head.shorthand
+    fld.value = _shared(_head_shorthand, ctx) or ''
 
 
 def branch_bg_color() -> str:
-    color = '{BACKGROUND_YELLOW}'
-    with contextlib.suppress(GitError):
-        repo = Repo('.')
-        color = '{BACKGROUND_GREEN}' if len(repo.status()) == 0 else '{BACKGROUND_RED}'
-    return color
+    status = _shared(_status)
+    if status is None:
+        return '{BACKGROUND_YELLOW}'
+    return '{BACKGROUND_RED}' if status.total else '{BACKGROUND_GREEN}'
 
 
 def branch_color() -> str:
-    color = '{BOLD_INTENSE_YELLOW}'
-    with contextlib.suppress(GitError):
-        repo = Repo('.')
-        color = '{BOLD_INTENSE_GREEN}' if len(
-            repo.status()) == 0 else '{BOLD_INTENSE_RED}'
-    return color
+    status = _shared(_status)
+    if status is None:
+        return '{BOLD_INTENSE_YELLOW}'
+    return '{BOLD_INTENSE_RED}' if status.total else '{BOLD_INTENSE_GREEN}'
 
 
 @PromptField.wrap(prefix="{BLUE}+", suffix="{RESET}", info="changed",
                   name='pygitstatus.changed')
 def changed(fld: PromptField, ctx: PromptFields):
-    fld.value = ''
-    count = 0
-
-    with contextlib.suppress(GitError):
-        repo = Repo('.')
-
-        for file_status in repo.status().values():
-            if FileStatus.WT_MODIFIED & file_status:
-                count = count + 1
-        if count > 0:
-            fld.value = str(count)
+    _set_status_count(fld, ctx, 'changed')
 
 
 @PromptField.wrap(
@@ -107,15 +177,7 @@ def conflicts(fld: PromptField, ctx: PromptFields):
     #       to the index and the working tree
     #       pygitstatus will though
     #       This is an intentional difference
-    fld.value = ''
-    with contextlib.suppress(GitError):
-        repo = Repo('.')
-        conflicted_count = len([
-            file_status for file_status in repo.status().values()
-            if FileStatus.CONFLICTED & file_status
-        ])
-        if conflicted_count > 0:
-            fld.value = str(conflicted_count)
+    _set_status_count(fld, ctx, 'conflicts')
 
 
 @PromptField.wrap(prefix='{BOLD_GREEN}', suffix='{RESET}', symbol='✓',
@@ -126,75 +188,49 @@ def clean(fld: PromptField, ctx: PromptFields):
     symbol: str
     symbol = fld.symbol  # type: ignore
 
-    fld.value = ''
-
-    with contextlib.suppress(GitError):
-        repo = Repo('.')
-        if len(repo.status()) == 0:
-            fld.value = symbol
+    status = _shared(_status, ctx)
+    fld.value = symbol if status and not status.total else ''
 
 
 def curr_branch() -> str | None:
+    # cheap, and not shared so that direct callers always get the current branch
     with contextlib.suppress(GitError):
-        repo = Repo('.')
-        return repo.head.shorthand
+        return _head_shorthand()
 
 
 @PromptField.wrap(prefix="{RED}-", suffix="{RESET}", info="deleted",
                   name='pygitstatus.deleted')
 def deleted(fld: PromptField, ctx: PromptFields):
-    fld.value = ''
-    count = 0
-
-    with contextlib.suppress(GitError):
-        repo = Repo('.')
-
-        for file_status in repo.status().values():
-            if FileStatus.WT_DELETED & file_status:
-                count = count + 1
-        if count > 0:
-            fld.value = str(count)
+    _set_status_count(fld, ctx, 'deleted')
 
 
 @PromptField.wrap(prefix="{CYAN}+", suffix="{RESET}", name='pygitstatus.lines_added')
 def lines_added(fld: PromptField, ctx: PromptFields):
-    fld.value = ''
-
-    with contextlib.suppress(GitError):
-        repo = Repo('.')
-        diff = repo.diff()
-        if isinstance(diff, Diff) and (inserts := diff.stats.insertions) > 0:
-            fld.value = str(inserts)
+    inserts = (_shared(_diff_stats, ctx) or (0, 0))[0]
+    fld.value = str(inserts) if inserts > 0 else ''
 
 
 @PromptField.wrap(prefix="{INTENSE_RED}-", suffix="{RESET}",
                   name='pygitstatus.lines_deleted')
 def lines_deleted(fld: PromptField, ctx: PromptFields):
-    fld.value = ''
-
-    with contextlib.suppress(GitError):
-        repo = Repo('.')
-        diff = repo.diff()
-        if isinstance(diff, Diff) and (deletes := diff.stats.deletions) > 0:
-            fld.value = str(deletes)
+    deletes = (_shared(_diff_stats, ctx) or (0, 0))[1]
+    fld.value = str(deletes) if deletes > 0 else ''
 
 
 @PromptField.wrap(name='pygitstatus.numstat')
 def numstat(fld: PromptField, ctx: PromptFields):
-    fld.value = str((0, 0))
-    insert = 0
-    delete = 0
+    fld.value = str(_shared(_diff_stats, ctx) or (0, 0))
 
+
+# xonsh's gitstatus.operations is not reused since it runs `git rev-parse`
+@PromptField.wrap(prefix="{CYAN}", separator="|", name='pygitstatus.operations')
+def operations(fld: PromptField, ctx: PromptFields):
+    separator: str = fld.separator  # type: ignore
+    op = ''
     with contextlib.suppress(GitError):
-        repo = Repo('.')
-        diff = repo.diff()
-        if isinstance(diff, Diff):
-            insert = diff.stats.insertions
-            delete = diff.stats.deletions
-    fld.value = str((insert, delete))
-
-
-operations = gitstatus_operations
+        op = separator.join(get_operations(Repo('.').path))
+    # assigned once, another thread may be reading it ($ENABLE_ASYNC_PROMPT)
+    fld.value = separator + op if op else ''
 
 
 @PromptField.wrap(name='pygitstatus.repo_path')
@@ -210,12 +246,7 @@ def repo_path(fld: PromptField, ctx: PromptFields):
 
 @PromptField.wrap(prefix=':', name='pygitstatus.short_head')
 def short_head(fld: PromptField, ctx: PromptFields):
-    fld.value = ''
-    with contextlib.suppress(GitError):
-        repo = Repo('.')
-        local_commit_hash = repo.head.target
-        if (local_commit := repo.get(local_commit_hash)) is not None:
-            fld.value = local_commit.short_id
+    fld.value = _shared(_head_short_id, ctx) or ''
 
 
 @PromptField.wrap(prefix="{RED}●", suffix="{RESET}", info="staged",
@@ -223,21 +254,7 @@ def short_head(fld: PromptField, ctx: PromptFields):
 def staged(fld: PromptField, ctx: PromptFields):
     # NOTE: Conflict files are intentionally excluded from the staged count.
     #       This is an intentional difference from gitstatus.
-    fld.value = ''
-    with contextlib.suppress(GitError):
-        repo = Repo('.')
-        staged_count = len([
-            file_status for file_status in repo.status().values() if any([
-                FileStatus.INDEX_MODIFIED & file_status,
-                FileStatus.INDEX_NEW & file_status,
-                FileStatus.INDEX_RENAMED & file_status,
-                FileStatus.INDEX_TYPECHANGE & file_status,
-                # Conflicts are intentionally excluded, unlike gitstatus
-                # FileStatus.CONFLICTED & file_status,
-            ])
-        ])
-        if staged_count > 0:
-            fld.value = str(staged_count)
+    _set_status_count(fld, ctx, 'staged')
 
 
 @PromptField.wrap(prefix="⚑", name='pygitstatus.stash_count')
@@ -252,37 +269,18 @@ def stash_count(fld: PromptField, ctx: PromptFields):
 
 @PromptField.wrap(name='pygitstatus.tag')
 def tag(fld: PromptField, ctx: PromptFields):
-    fld.value = ''
-    with contextlib.suppress(GitError):
-        repo = Repo('.')
-        fld.value = repo.describe(describe_strategy=DescribeStrategy.TAGS)
+    fld.value = _shared(_describe_tags, ctx) or ''
 
 
 @PromptField.wrap(name='pygitstatus.tag_or_hash')
 def tag_or_hash(fld: PromptField, ctx: PromptFields):
-    fld.value = ''
-    with contextlib.suppress(GitError):
-        repo = Repo('.')
-        fld.value = repo.describe(describe_strategy=DescribeStrategy.TAGS)
-
-    if not fld.value:
-        with contextlib.suppress(GitError):
-            repo = Repo('.')
-            fld.value = repo.lookup_reference(repo.head.name).peel(
-                Commit).short_id  #type: ignore # pylance can't tell that this is fine
+    fld.value = (_shared(_describe_tags, ctx)
+                 or _shared(_head_short_id, ctx) or '')
 
 
 @PromptField.wrap(prefix="…", info="untracked", name='pygitstatus.untracked')
 def untracked(fld: PromptField, ctx: PromptFields):
-    fld.value = ''
-    with contextlib.suppress(GitError):
-        repo = Repo('.')
-        untracked_count = len([
-            file_status for file_status in repo.status().values()
-            if FileStatus.WT_NEW & file_status
-        ])
-        if untracked_count > 0:
-            fld.value = str(untracked_count)
+    _set_status_count(fld, ctx, 'untracked')
 
 
 class PyGitStatus(MultiPromptField):
