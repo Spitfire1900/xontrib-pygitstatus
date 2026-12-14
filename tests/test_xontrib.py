@@ -51,7 +51,7 @@ def cd(path: PathLike):
 
 def test_ahead(git_repo, tmp_path):
     with cd(git_repo.working_tree_dir):
-        remote: Remote = git_repo.create_remote('origin', tmp_path)
+        remote: Remote = git_repo.create_remote('origin', str(tmp_path))
         remote.fetch()
         git_repo.index.commit('initial commit')
         remote_ref = RemoteReference(
@@ -64,7 +64,7 @@ def test_ahead(git_repo, tmp_path):
 
 def test_behind(git_repo, tmp_path):
     with cd(git_repo.working_tree_dir):
-        remote: Remote = git_repo.create_remote('origin', tmp_path)
+        remote: Remote = git_repo.create_remote('origin', str(tmp_path))
         remote.fetch()
         init_commit = git_repo.index.commit('initial commit')
         git_repo.index.commit('commit 2')
@@ -408,6 +408,6 @@ def test_pygitstatus(git_repo):
         print(git_repo.git.status() + '...' + os.linesep +
               git_repo.git.status('--porcelain'))
         pygitstatus_expected = '{CYAN}f1↑·1↓·1{CYAN}|MERGING{RESET}|{RED}●2{RESET}{RED}×1{RESET}{BLUE}+1{RESET}{RED}-1{RESET}…1⚑1'  # noqa: E501, RUF001
-        gitstatus_expected = '{CYAN}f1↑·1↓·1{CYAN}|MERGING{RESET}|{RED}●3{RESET}{BLUE}+1{RESET}{RED}-1{RESET}…1⚑1'  # noqa: E501
+        gitstatus_expected = '{CYAN}f1↑·1↓·1{CYAN}|MERGING{RESET}|{RED}●2{RESET}{RED}×1{RESET}{BLUE}+1{RESET}{RED}-1{RESET}…1⚑1'  # noqa: E501, RUF001
         assert PromptFormatter()('{pygitstatus}') == pygitstatus_expected
         assert PromptFormatter()('{gitstatus}') == gitstatus_expected
